@@ -36,7 +36,7 @@ for a in "${ARCHS[@]}"; do ARCHFLAGS+=(-arch "$a"); done
 
 echo "== 1) 编译特权辅助程序 fanctl =="
 cc -O2 -Wall -Wextra "${ARCHFLAGS[@]}" -o "$HELPER/fanctl" "$HELPER/fanctl.c" \
-   -framework IOKit -framework CoreFoundation
+   -framework IOKit -framework CoreFoundation -framework SystemConfiguration
 echo "   -> $HELPER/fanctl  ($(lipo -archs "$HELPER/fanctl"))"
 
 echo "== 2) 编译 SwiftUI 应用 =="

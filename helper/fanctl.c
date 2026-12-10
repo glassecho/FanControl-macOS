@@ -9,7 +9,7 @@
 //   fanctl daemon <start|stop|restart>                           (root)
 //   fanctl version
 //
-// Build: cc -O2 -o fanctl fanctl.c -framework IOKit
+// Build: cc -O2 -o fanctl fanctl.c -framework IOKit -framework CoreFoundation -framework SystemConfiguration
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +25,7 @@
 #include <time.h>
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <mach/processor_info.h>
@@ -34,6 +35,7 @@
 #include <net/if.h>
 #include <net/route.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <libproc.h>
 
@@ -376,24 +378,87 @@ static int proc_snapshot(proc_sample_t *out, int cap) {
     return m;
 }
 
-/* ---- 网络：主网卡的累计收发字节 ---- */
+/* 读系统当前主 IPv4 接口（跟随「网络服务顺序」/默认路由），失败返回 0。 */
+static int primary_ipv4_iface(char *out, size_t outlen) {
+    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("fanctl"), NULL, NULL);
+    if (!store) return 0;
+    CFDictionaryRef dict = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
+    CFRelease(store);
+    if (!dict) return 0;
+    int ok = 0;
+    CFStringRef name = CFDictionaryGetValue(dict, CFSTR("PrimaryInterface"));
+    if (name && CFGetTypeID(name) == CFStringGetTypeID())
+        ok = CFStringGetCString(name, out, (CFIndex)outlen, kCFStringEncodingUTF8) ? 1 : 0;
+    CFRelease(dict);
+    return ok && out[0];
+}
+
+static int ipv4_is_linklocal(const struct sockaddr *sa) {
+    if (!sa || sa->sa_family != AF_INET) return 0;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    return (ntohl(sin->sin_addr.s_addr) & 0xffff0000u) == 0xa9fe0000u; /* 169.254.0.0/16 */
+}
+
+static int iface_is_virtual(const char *nm) {
+    return !strcmp(nm, "lo0") || !strncmp(nm, "utun", 4) ||
+           !strncmp(nm, "awdl", 4) || !strncmp(nm, "llw", 3) ||
+           !strncmp(nm, "bridge", 6) || !strncmp(nm, "vmenet", 6) ||
+           !strncmp(nm, "ap", 2);
+}
+
+/*
+ * 网络：选一张「真正在上网」的网卡读累计收发字节。
+ *
+ * 旧逻辑按内核 if_index 取第一个带 IPv4 的接口。黑苹果上板载网口常常
+ * index 更小，直连另一台电脑时只有 169.254 自分配地址也会被选中，
+ * 监控速率就会一直钉在那张没用的口上。
+ *
+ * 现在的优先级：
+ *   1. SystemConfiguration 的 PrimaryInterface（跟服务顺序/默认路由一致）
+ *   2. 第一个非链路本地（非 169.254）的 IPv4 接口
+ *   3. 任意剩余 IPv4 接口 / 第一个 up 的 en*
+ */
 static int net_snapshot(char *ifname, size_t iflen, net_bytes_t *out) {
     char have[32][IFNAMSIZ];
+    int linklocal[32];
     int nh = 0;
     struct ifaddrs *ifa = NULL;
     if (getifaddrs(&ifa) == 0) {
         for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
             if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
             const char *nm = p->ifa_name;
-            if (!strcmp(nm, "lo0") || !strncmp(nm, "utun", 4) ||
-                !strncmp(nm, "awdl", 4) || !strncmp(nm, "llw", 3) ||
-                !strncmp(nm, "bridge", 6)) continue;
-            int dup = 0;
-            for (int i = 0; i < nh; i++) if (!strcmp(have[i], nm)) { dup = 1; break; }
-            if (!dup && nh < 32) snprintf(have[nh++], IFNAMSIZ, "%s", nm);
+            if (iface_is_virtual(nm)) continue;
+            int dup = 0, di = -1;
+            for (int i = 0; i < nh; i++) if (!strcmp(have[i], nm)) { dup = 1; di = i; break; }
+            int ll = ipv4_is_linklocal(p->ifa_addr);
+            if (dup) {
+                /* 同一网卡若还有非链路本地地址，取消「仅链路本地」标记 */
+                if (!ll) linklocal[di] = 0;
+                continue;
+            }
+            if (nh < 32) {
+                snprintf(have[nh], IFNAMSIZ, "%s", nm);
+                linklocal[nh] = ll;
+                nh++;
+            }
         }
         freeifaddrs(ifa);
     }
+
+    char prefer[IFNAMSIZ] = "";
+    char primary[IFNAMSIZ] = "";
+    if (primary_ipv4_iface(primary, sizeof primary)) {
+        for (int i = 0; i < nh; i++) {
+            if (!strcmp(have[i], primary)) { snprintf(prefer, sizeof prefer, "%s", primary); break; }
+        }
+    }
+    if (!prefer[0]) {
+        for (int i = 0; i < nh; i++) {
+            if (!linklocal[i]) { snprintf(prefer, sizeof prefer, "%s", have[i]); break; }
+        }
+    }
+    if (!prefer[0] && nh > 0)
+        snprintf(prefer, sizeof prefer, "%s", have[0]);
 
     int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
     size_t len = 0;
@@ -411,9 +476,12 @@ static int net_snapshot(char *ifname, size_t iflen, net_bytes_t *out) {
             char nm[IFNAMSIZ] = "";
             if (if_indextoname(i2->ifm_index, nm)) {
                 int want = 0;
-                for (int i = 0; i < nh; i++) if (!strcmp(have[i], nm)) { want = 1; break; }
-                /* 一个 IPv4 接口都没有时退而求其次：第一个 up 的 en* */
-                if (!want && nh == 0 && !strncmp(nm, "en", 2) && (i2->ifm_flags & IFF_UP)) want = 1;
+                if (prefer[0]) {
+                    want = !strcmp(nm, prefer);
+                } else if (nh == 0 && !strncmp(nm, "en", 2) && (i2->ifm_flags & IFF_UP)) {
+                    /* 一个 IPv4 接口都没有时退而求其次：第一个 up 的 en* */
+                    want = 1;
+                }
                 if (want) {
                     found = 1;
                     snprintf(ifname, iflen, "%s", nm);

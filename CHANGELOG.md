@@ -1,5 +1,15 @@
 # 更新日志
 
+## Unreleased
+
+### 修复
+
+- **网络监控选错网卡。** `fanctl sys` 以前按内核 `if_index` 取第一张带 IPv4 的口；
+  板载网口直连另一台电脑、只有 `169.254` 自分配地址时，常常比 Wi‑Fi / USB 网卡
+  index 更小，速率就会一直钉在那张口上。现在优先用 SystemConfiguration 的
+  `PrimaryInterface`（跟网络服务顺序 / 默认路由一致），其次跳过链路本地地址，
+  再退回旧逻辑。
+
 ## 1.6.0
 
 ### 新增
